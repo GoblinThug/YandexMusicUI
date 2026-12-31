@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "yamusic",
+  "version": "${version}",
+  "name": "YaMusic",
+  "description": "Яндекс Музыка в Minecraft через официальный OAuth и неофициальный API. Любимое, Моя волна, стеклянный плеер. Неофициальный клиентский мод.",
+  "environment": "client",
+  "entrypoints": {"client": ["dev.yamusic.YaMusic"]},
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

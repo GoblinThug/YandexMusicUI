@@ -1,0 +1,3 @@
+Icons from Solar Icon Set by 480 Design (https://solar.480design.cc/)
+License: CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+Style: Bold (heart outline = Linear; shuffle = Linear). Sourced via Iconify API / Solar paths.
