@@ -36,8 +36,8 @@ final class LyricSettings {
 	static boolean hudEnabled = true;
 	static boolean worldEnabled = true;
 	static boolean karaokeNeighbors = true;
-	static boolean textOutline = true;
-	static boolean textShadow = true;
+	static boolean textOutline = false;
+	static boolean textShadow = false;
 	/** Outline radius in pixels (1–3). */
 	static int outlineThickness = 1;
 	/** Outline opacity 0.15–1.0. */
@@ -53,6 +53,7 @@ final class LyricSettings {
 	static UiTheme.Accent uiAccent = UiTheme.Accent.RED;
 	/** Widget idle transparency 0–100 in steps of 10 (100 = fully invisible). */
 	static int idleTransparency = 80;
+	static MusicService musicService = MusicService.YANDEX;
 
 	private LyricSettings() {
 	}
@@ -138,6 +139,12 @@ final class LyricSettings {
 					int pct = clampInt(val, 0, 100, idleTransparency);
 					idleTransparency = Math.round(pct / 10f) * 10;
 				}
+				case "service" -> {
+					try {
+						musicService = MusicService.valueOf(val);
+					} catch (IllegalArgumentException ignored) {
+					}
+				}
 				default -> {
 				}
 			}
@@ -180,6 +187,7 @@ final class LyricSettings {
 				theme=%s
 				accent=%s
 				idleTransparency=%d
+				service=%s
 				""".formatted(
 				hudEnabled ? "on" : "off",
 				worldEnabled ? "on" : "off",
@@ -195,7 +203,8 @@ final class LyricSettings {
 				worldScale,
 				uiMode.name(),
 				uiAccent.name(),
-				idleTransparency
+				idleTransparency,
+				musicService.name()
 			).replace("\n", System.lineSeparator()));
 		} catch (IOException ignored) {
 		}
@@ -218,6 +227,11 @@ final class LyricSettings {
 
 	static void cycleUiAccent() {
 		uiAccent = uiAccent.next();
+		save();
+	}
+
+	static void cycleMusicService() {
+		musicService = musicService.next();
 		save();
 	}
 

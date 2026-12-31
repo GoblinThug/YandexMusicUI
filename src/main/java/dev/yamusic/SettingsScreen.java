@@ -35,6 +35,7 @@ final class SettingsScreen extends Screen {
 	private McButton neighborsToggle;
 	private McButton widgetBtn;
 	private McButton idleTransparencyValue;
+	private McButton serviceBtn;
 	private McButton themeBtn;
 	private McButton accentBtn;
 	private McButton colorBtn;
@@ -78,6 +79,15 @@ final class SettingsScreen extends Screen {
 		int w = PANEL_W - PAD * 2;
 		int cy = 0;
 
+		addCaption(cy, "Сервис");
+		cy += 12;
+		this.serviceBtn = addToggle(left, cy, w, () -> {
+			MusicService next = LyricSettings.musicService.next();
+			YaMusic.PLAYER.switchService(next);
+			refresh();
+		}).accent(true);
+
+		cy += ROW_H + SECTION_GAP;
 		addCaption(cy, "Оформление");
 		cy += 12;
 		this.themeBtn = addToggle(left, cy, w, () -> {
@@ -244,6 +254,10 @@ final class SettingsScreen extends Screen {
 	}
 
 	private void refresh() {
+		if (this.serviceBtn != null) {
+			this.serviceBtn.setLabel("Музыка: " + LyricSettings.musicService.label);
+			this.serviceBtn.accent(true);
+		}
 		if (this.themeBtn != null) {
 			this.themeBtn.setLabel("Тема: " + LyricSettings.uiMode.label);
 			this.themeBtn.accent(false);
@@ -358,7 +372,7 @@ final class SettingsScreen extends Screen {
 	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
 		McUi.panel(g, this.x, this.y, PANEL_W, PANEL_H);
 		McUi.label(g, this.font, "Настройки", this.x + PAD, this.y + 12, McUi.YANDEX, false);
-		McUi.label(g, this.font, "Тема, текст и отображение", this.x + PAD, this.y + 24, McUi.MUTED, false);
+		McUi.label(g, this.font, "Сервис, тема и отображение", this.x + PAD, this.y + 24, McUi.MUTED, false);
 		McUi.divider(g, this.x + 12, this.y + 36, PANEL_W - 24);
 
 		boolean scissor = false;

@@ -23,7 +23,7 @@ final class AudioEngine implements AutoCloseable {
 	private volatile Runnable onFinished;
 	private volatile float volume = 0.85f;
 	private volatile SourceDataLine activeLine;
-	private volatile byte[] currentMp3;
+	private volatile byte[] currentAudio;
 	private volatile long startAtMs;
 
 	void onFinished(Runnable runnable) {
@@ -58,13 +58,14 @@ final class AudioEngine implements AutoCloseable {
 		return volume;
 	}
 
-	void play(byte[] mp3, long expectedDurationMs) {
-		playFrom(mp3, expectedDurationMs, 0L, false);
+	/** Play MP3 or WAV (PCM) bytes. */
+	void play(byte[] audio, long expectedDurationMs) {
+		playFrom(audio, expectedDurationMs, 0L, false);
 	}
 
 	/** Seek within the current track. Restarts decode from the target time. */
 	void seek(long ms) {
-		byte[] data = currentMp3;
+		byte[] data = currentAudio;
 		if (data == null || !playing.get()) {
 			return;
 		}
@@ -74,16 +75,16 @@ final class AudioEngine implements AutoCloseable {
 		playFrom(data, durationMs, target, keepPaused);
 	}
 
-	private void playFrom(byte[] mp3, long expectedDurationMs, long fromMs, boolean startPaused) {
+	private void playFrom(byte[] audio, long expectedDurationMs, long fromMs, boolean startPaused) {
 		stop(false);
-		currentMp3 = mp3;
+		currentAudio = audio;
 		durationMs = expectedDurationMs;
 		startAtMs = Math.max(0L, fromMs);
 		positionMs.set(startAtMs);
 		stop.set(false);
 		paused.set(startPaused);
 		playing.set(true);
-		worker = Thread.ofPlatform().daemon().name("YaMusic audio").start(() -> run(mp3, startAtMs));
+		worker = Thread.ofPlatform().daemon().name("YaMusic audio").start(() -> run(audio, startAtMs));
 	}
 
 	void toggle() {
@@ -124,14 +125,14 @@ final class AudioEngine implements AutoCloseable {
 		if (clearPlaying) {
 			playing.set(false);
 			positionMs.set(0L);
-			currentMp3 = null;
+			currentAudio = null;
 			startAtMs = 0L;
 		}
 	}
 
-	private void run(byte[] mp3, long fromMs) {
+	private void run(byte[] audio, long fromMs) {
 		try (
-			AudioInputStream raw = AudioSystem.getAudioInputStream(new ByteArrayInputStream(mp3))
+			AudioInputStream raw = AudioSystem.getAudioInputStream(new ByteArrayInputStream(audio))
 		) {
 			AudioFormat base = raw.getFormat();
 			AudioFormat pcm = new AudioFormat(

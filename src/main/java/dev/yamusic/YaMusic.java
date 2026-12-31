@@ -22,6 +22,8 @@ public final class YaMusic implements ClientModInitializer {
 	static final Player PLAYER = new Player();
 	private static final Path SETTING = FabricLoader.getInstance().getConfigDir().resolve("yamusic-hud.txt");
 	private static final Path WIDGET_POS = FabricLoader.getInstance().getConfigDir().resolve("yamusic-widget.txt");
+	private static final long FADE_HOLD_MS = 2800L;
+	private static final long FADE_MS = 1400L;
 	static KeyMapping open;
 	static KeyMapping previous;
 	static KeyMapping toggle;
@@ -33,6 +35,8 @@ public final class YaMusic implements ClientModInitializer {
 	private static boolean draggingSeek;
 	private static boolean wasInWorld;
 	private static boolean wasAltDown;
+	private static String fadeTrackKey = "";
+	private static long fadeHoldUntilMs;
 
 	public void onInitializeClient() {
 		KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("yamusic", "player"));
@@ -74,7 +78,7 @@ public final class YaMusic implements ClientModInitializer {
 					int sh = minecraft.getWindow().getGuiScaledHeight();
 					MusicScreen.clampWidget(sw, sh);
 					boolean altEdit = minecraft.gui.screen() instanceof WidgetDragScreen;
-					float alpha = WidgetFade.opacity(state, altEdit);
+					float alpha = widgetOpacity(state, altEdit);
 					MusicScreen.widget(guiGraphicsExtractor, minecraft.font, state, alpha);
 					// Karaoke under the widget stays fully opaque regardless of widget fade.
 					LyricOverlay.render(guiGraphicsExtractor, minecraft.font, state, sw, sh, 1f);
@@ -235,7 +239,7 @@ public final class YaMusic implements ClientModInitializer {
 			saveWidgetPos();
 			minecraft.gui.setScreen(null);
 		} else if (screen == null) {
-			WidgetFade.punch();
+			punchWidgetFade();
 			minecraft.gui.setScreen(new WidgetDragScreen());
 			minecraft.mouseHandler.setIgnoreFirstMove();
 			minecraft.mouseHandler.resyncMousePosition();
@@ -281,5 +285,35 @@ public final class YaMusic implements ClientModInitializer {
 				message(MusicScreen.statusText(Player.Status.NEED_AUTH));
 			}
 		}
+	}
+
+	/** Full opacity on track change / Alt, then gently fades to idle transparency. */
+	private static float widgetOpacity(Player.State state, boolean forceFull) {
+		if (forceFull) {
+			return 1f;
+		}
+		float dim = LyricSettings.idleOpacity();
+		if (dim >= 0.999f) {
+			return 1f;
+		}
+		String key = state.title() + '\0' + state.artist() + '\0' + state.duration();
+		long now = System.currentTimeMillis();
+		if (!key.equals(fadeTrackKey)) {
+			fadeTrackKey = key;
+			fadeHoldUntilMs = now + FADE_HOLD_MS;
+		}
+		if (now <= fadeHoldUntilMs) {
+			return 1f;
+		}
+		float t = (now - fadeHoldUntilMs) / (float) FADE_MS;
+		if (t >= 1f) {
+			return dim;
+		}
+		t = t * t * (3f - 2f * t);
+		return 1f + (dim - 1f) * t;
+	}
+
+	private static void punchWidgetFade() {
+		fadeHoldUntilMs = System.currentTimeMillis() + FADE_HOLD_MS;
 	}
 }

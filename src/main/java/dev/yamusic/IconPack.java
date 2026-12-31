@@ -6,28 +6,30 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.Optional;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.Resource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Icons: baked into the jar at {@code assets/yamusic/textures/icons/*.png},
  * optionally overridden by {@code config/yamusic/icons/*.png}.
+ * <p>
+ * Always uploaded as {@link DynamicTexture} so a bad zip entry cannot leave a
+ * missing-texture (magenta) slot — failed loads fall through to vector icons.
  */
 final class IconPack {
 	private static final Logger LOG = LoggerFactory.getLogger("YaMusic");
 	private static final Path DIR = FabricLoader.getInstance().getConfigDir().resolve("yamusic").resolve("icons");
-	private static final Map<Kind, Identifier> OVERRIDES = new EnumMap<>(Kind.class);
-	private static final Set<Kind> BUILTIN = EnumSet.noneOf(Kind.class);
+	private static final Map<Kind, Identifier> LOADED = new EnumMap<>(Kind.class);
 	private static boolean ready;
 
 	enum Kind {
@@ -68,14 +70,11 @@ final class IconPack {
 				Files.writeString(readme, """
 					Опциональный оверрайд иконок (перекрывает те, что вшиты в мод).
 
-					В исходниках мода клади PNG сюда:
-					  src/main/resources/assets/yamusic/textures/icons/
-
 					prev.png / play.png / pause.png / next.png / shuffle.png
 					heart.png / heart_on.png / cross.png
 					eye.png / eye_off.png / speaker.png / logout.png
 
-					После замены в config — переоткрой плеер.
+					После замены — переоткрой плеер.
 					""".replace("\n", System.lineSeparator()));
 			}
 		} catch (IOException e) {
@@ -85,41 +84,55 @@ final class IconPack {
 
 	static synchronized void reload(Minecraft minecraft) {
 		ensureFolder();
-		for (Identifier old : OVERRIDES.values()) {
+		for (Identifier old : LOADED.values()) {
 			minecraft.getTextureManager().release(old);
 		}
-		OVERRIDES.clear();
-		BUILTIN.clear();
+		LOADED.clear();
 
 		for (Kind kind : Kind.values()) {
-			Path file = DIR.resolve(kind.file);
-			if (Files.isRegularFile(file)) {
-				try (InputStream in = Files.newInputStream(file)) {
-					NativeImage image = NativeImage.read(in);
-					Identifier id = Identifier.fromNamespaceAndPath(
-						"yamusic", "custom_icon/" + kind.name().toLowerCase(Locale.ROOT)
-					);
-					DynamicTexture texture = new DynamicTexture(() -> "yamusic " + kind.file, image);
-					minecraft.getTextureManager().register(id, texture);
-					OVERRIDES.put(kind, id);
-					continue;
+			Identifier id = Identifier.fromNamespaceAndPath(
+				"yamusic", "icon_dyn/" + kind.name().toLowerCase(Locale.ROOT)
+			);
+			NativeImage image = null;
+			Path override = DIR.resolve(kind.file);
+			if (Files.isRegularFile(override)) {
+				try (InputStream in = Files.newInputStream(override)) {
+					image = NativeImage.read(in);
 				} catch (Exception e) {
-					LOG.warn("Failed to load override icon {}", file.getFileName(), e);
+					LOG.warn("Bad override icon {}", override.getFileName(), e);
 				}
 			}
-			if (resourceExists(minecraft, kind.builtin)) {
-				BUILTIN.add(kind);
+			if (image == null) {
+				image = readBuiltin(minecraft, kind);
+			}
+			if (image == null) {
+				continue;
+			}
+			try {
+				DynamicTexture texture = new DynamicTexture(() -> "yamusic " + kind.file, image);
+				minecraft.getTextureManager().register(id, texture);
+				LOADED.put(kind, id);
+			} catch (Exception e) {
+				image.close();
+				LOG.warn("Failed to register icon {}", kind.file, e);
 			}
 		}
 		ready = true;
-		LOG.info("Icons: overrides={}, builtin={}", OVERRIDES.keySet(), BUILTIN);
+		LOG.info("Icons loaded: {}", LOADED.keySet());
 	}
 
-	private static boolean resourceExists(Minecraft minecraft, Identifier id) {
+	private static NativeImage readBuiltin(Minecraft minecraft, Kind kind) {
 		try {
-			return minecraft.getResourceManager().getResource(id).isPresent();
+			Optional<Resource> res = minecraft.getResourceManager().getResource(kind.builtin);
+			if (res.isEmpty()) {
+				return null;
+			}
+			try (InputStream in = res.get().open()) {
+				return NativeImage.read(in);
+			}
 		} catch (Exception e) {
-			return false;
+			LOG.warn("Builtin icon {} unreadable — vector fallback ({})", kind.file, e.toString());
+			return null;
 		}
 	}
 
@@ -128,25 +141,17 @@ final class IconPack {
 			reload(Minecraft.getInstance());
 		}
 		Kind key = kind;
-		if (kind == Kind.HEART_ON && !has(Kind.HEART_ON) && has(Kind.HEART)) {
+		if (kind == Kind.HEART_ON && !LOADED.containsKey(Kind.HEART_ON) && LOADED.containsKey(Kind.HEART)) {
 			key = Kind.HEART;
 		}
-		if (kind == Kind.EYE_OFF && !has(Kind.EYE_OFF) && has(Kind.EYE)) {
+		if (kind == Kind.EYE_OFF && !LOADED.containsKey(Kind.EYE_OFF) && LOADED.containsKey(Kind.EYE)) {
 			key = Kind.EYE;
 		}
-		Identifier override = OVERRIDES.get(key);
-		if (override != null) {
-			g.blit(RenderPipelines.GUI_TEXTURED, override, x, y, 0.0f, 0.0f, size, size, size, size, color);
-			return true;
+		Identifier id = LOADED.get(key);
+		if (id == null) {
+			return false;
 		}
-		if (BUILTIN.contains(key)) {
-			g.blit(RenderPipelines.GUI_TEXTURED, key.builtin, x, y, 0.0f, 0.0f, size, size, size, size, color);
-			return true;
-		}
-		return false;
-	}
-
-	private static boolean has(Kind kind) {
-		return OVERRIDES.containsKey(kind) || BUILTIN.contains(kind);
+		g.blit(RenderPipelines.GUI_TEXTURED, id, x, y, 0.0f, 0.0f, size, size, size, size, color);
+		return true;
 	}
 }

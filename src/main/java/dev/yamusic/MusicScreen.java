@@ -14,7 +14,7 @@ import net.minecraft.network.chat.Component;
 
 final class MusicScreen extends Screen {
 	static final int PANEL_W = 340;
-	static final int PANEL_H = 278;
+	static final int PANEL_H = 300;
 	static final int WIDGET_W = 204;
 	static final int WIDGET_H = 72;
 	static final int HIT_NONE = 0;
@@ -31,8 +31,10 @@ final class MusicScreen extends Screen {
 	private static final int TOP_BTN = 20;
 	private static final int COVER = 56;
 	private static final int TRACK_H = 78;
+	private static final int AUTH_H = 148;
 	private static final int ROW_H = 22;
 	private static final int SLIDER_H = 16;
+	private static final int LOGIN_H = 24;
 
 	private Control prev;
 	private Control play;
@@ -48,7 +50,9 @@ final class MusicScreen extends Screen {
 	private Control waveSrc;
 	private VolumeSlider volume;
 	private SeekSlider seek;
-	private McButton loginBrowser;
+	private McButton loginYandex;
+	private McButton loginSpotify;
+	private McButton loginSoundCloud;
 	private McButton retry;
 	private int x;
 	private int y;
@@ -98,12 +102,13 @@ final class MusicScreen extends Screen {
 			this.contentLeft, volumeY, this.contentW, SLIDER_H, YaMusic.PLAYER.volume()
 		));
 
-		// Transport: [prev play next] · [shuffle like dislike], centered.
+		// Transport: [prev play next] · [shuffle like dislike] (hidden for SoundCloud guest).
+		boolean scGuest = soundCloudGuest();
 		int controlsY = volumeY + SLIDER_H + 10;
-		int groupGap = 12;
+		int groupGap = scGuest ? 0 : 12;
 		int trioMain = BTN * 2 + PLAY + GAP * 2;
-		int trioSide = BTN * 3 + GAP * 2;
-		int rowW = trioMain + groupGap + trioSide;
+		int trioSide = scGuest ? 0 : BTN * 3 + GAP * 2;
+		int rowW = trioMain + (scGuest ? 0 : groupGap + trioSide);
 		int cx = this.x + (PANEL_W - rowW) / 2;
 		int playY = controlsY - (PLAY - BTN) / 2;
 		this.prev = this.addRenderableWidget(iconBtn(cx, controlsY, BTN, Icon.PREV, "Назад", YaMusic.previous,
@@ -137,7 +142,7 @@ final class MusicScreen extends Screen {
 			() -> YaMusic.openSettings(this)
 		));
 
-		// Sources — equal widths; logout squares the right edge.
+		// Sources — equal widths; logout squares the right edge. Hidden for SoundCloud guest.
 		int footerY = this.y + PANEL_H - 34;
 		int logoutSize = ROW_H;
 		int sourceW = (this.contentW - logoutSize - GAP * 2) / 2;
@@ -149,12 +154,35 @@ final class MusicScreen extends Screen {
 			this.contentLeft + this.contentW - logoutSize, footerY, logoutSize, Icon.LOGOUT, "Выйти", null,
 			YaMusic.PLAYER::logout));
 
-		this.loginBrowser = this.addRenderableWidget(
-			new McButton(this.contentLeft, this.trackTop + 28, this.contentW, 24, "Войти через Яндекс", YaMusic.PLAYER::startBrowserLogin)
-				.accent(true)
+		int loginPad = 8;
+		int loginX = this.contentLeft + loginPad;
+		int loginW = this.contentW - loginPad * 2;
+		int loginY1 = this.trackTop + 40;
+		int loginY2 = loginY1 + LOGIN_H + GAP;
+		MusicService svc = YaMusic.PLAYER.service();
+		this.loginYandex = this.addRenderableWidget(
+			new McButton(loginX, loginY1, loginW, LOGIN_H, "Войти через Яндекс", () -> {
+				YaMusic.PLAYER.switchService(MusicService.YANDEX);
+				YaMusic.PLAYER.startBrowserLogin();
+			}).accent(svc == MusicService.YANDEX)
+		);
+		// Spotify login hidden — kept for code compatibility, never shown.
+		this.loginSpotify = this.addRenderableWidget(
+			new McButton(loginX, loginY2, loginW, LOGIN_H, "Войти через Spotify", () -> {
+				YaMusic.PLAYER.switchService(MusicService.SPOTIFY);
+				YaMusic.PLAYER.startBrowserLogin();
+			}).accent(false)
+		);
+		this.loginSpotify.visible = false;
+		this.loginSpotify.active = false;
+		this.loginSoundCloud = this.addRenderableWidget(
+			new McButton(loginX, loginY2, loginW, LOGIN_H, "Войти через SoundCloud", () -> {
+				YaMusic.PLAYER.switchService(MusicService.SOUNDCLOUD);
+				YaMusic.PLAYER.startBrowserLogin();
+			}).accent(svc == MusicService.SOUNDCLOUD)
 		);
 		this.retry = this.addRenderableWidget(
-			new McButton(this.contentLeft, this.trackTop + 28, this.contentW, 24, "Перезапустить", YaMusic.PLAYER::retry)
+			new McButton(loginX, this.trackTop + TRACK_H + 8, loginW, LOGIN_H, "Перезапустить", YaMusic.PLAYER::retry)
 				.accent(true)
 		);
 
@@ -163,6 +191,11 @@ final class MusicScreen extends Screen {
 
 	private Control iconBtn(int x, int y, int size, Icon icon, String tip, KeyMapping key, Runnable action) {
 		return new Control(this, x, y, size, icon, tip, key, action);
+	}
+
+	/** SoundCloud guest has no real likes/wave — hide those controls. */
+	private static boolean soundCloudGuest() {
+		return YaMusic.PLAYER.usingSoundCloud();
 	}
 
 	private static String hudLabel() {
@@ -208,11 +241,22 @@ final class MusicScreen extends Screen {
 		this.play.label(state.playing() ? "Пауза" : "Играть");
 		this.like.filled = state.liked();
 		this.hud.filled = YaMusic.visible;
-		boolean auth = !YaMusic.PLAYER.loggedIn() || state.status() == Player.Status.NEED_AUTH;
-		if (this.loginBrowser != null) {
-			this.loginBrowser.visible = auth;
+		boolean auth = !YaMusic.PLAYER.loggedIn()
+			|| state.status() == Player.Status.NEED_AUTH
+			|| state.status() == Player.Status.ERROR;
+		if (this.loginYandex != null && this.loginSpotify != null && this.loginSoundCloud != null) {
+			MusicService svc = YaMusic.PLAYER.service();
+			this.loginYandex.visible = auth;
+			this.loginSpotify.visible = false;
+			this.loginSoundCloud.visible = auth;
+			this.loginYandex.active = auth;
+			this.loginSpotify.active = false;
+			this.loginSoundCloud.active = auth;
+			this.loginYandex.accent(svc == MusicService.YANDEX);
+			this.loginSpotify.accent(false);
+			this.loginSoundCloud.accent(svc == MusicService.SOUNDCLOUD);
 			this.retry.visible = !auth && error && !loading;
-			this.retry.active = !loading;
+			this.retry.active = !auth && error && !loading;
 			this.logout.visible = !auth;
 			if (this.settingsBtn != null) {
 				this.settingsBtn.visible = !auth;
@@ -220,29 +264,43 @@ final class MusicScreen extends Screen {
 			if (this.searchBtn != null) {
 				this.searchBtn.visible = !auth;
 			}
+			boolean scGuest = soundCloudGuest();
+			if (this.likedSrc != null) {
+				this.likedSrc.visible = !auth && !scGuest;
+			}
+			if (this.waveSrc != null) {
+				this.waveSrc.visible = !auth && !scGuest;
+			}
 			this.prev.visible = !auth && !error;
 			this.play.visible = !auth && !error;
 			this.forward.visible = !auth && !error;
 			if (this.shuffle != null) {
-				this.shuffle.visible = !auth && !error;
+				this.shuffle.visible = !auth && !error && !scGuest;
 			}
-			this.like.visible = !auth && !error;
-			this.dislike.visible = !auth && !error;
+			this.like.visible = !auth && !error && !scGuest;
+			this.dislike.visible = !auth && !error && !scGuest;
 			this.volume.visible = !auth && !error;
 			if (this.seek != null) {
 				this.seek.visible = !auth && !error;
-				this.seek.syncFromPlayer();
+				if (!auth) {
+					this.seek.syncFromPlayer();
+				}
 			}
 		}
 	}
 
 	static String statusText(Player.Status status) {
+		String brand = switch (YaMusic.PLAYER.service()) {
+			case SPOTIFY -> "Spotify";
+			case SOUNDCLOUD -> "SoundCloud";
+			case YANDEX -> "Яндекс Музыка";
+		};
 		return switch (status) {
-			case NEED_AUTH -> "Войди в Яндекс Музыку";
+			case NEED_AUTH -> "Войди в " + brand;
 			case LOADING -> "Загрузка…";
 			case EMPTY -> "Нет треков";
 			case ERROR -> "Ошибка API";
-			case READY -> "Яндекс Музыка";
+			case READY -> brand;
 		};
 	}
 
@@ -284,18 +342,22 @@ final class MusicScreen extends Screen {
 		McUi.label(g, font, McUi.clip(font, track(state), textW), tx, y + 14, McUi.TEXT, false);
 		McUi.label(g, font, McUi.clip(font, artist(state), textW), tx, y + 26, McUi.MUTED, false);
 
+		boolean scGuest = soundCloudGuest();
 		float progress = state.duration() <= 0L ? 0f : (float) state.elapsed() / (float) state.duration();
-		McUi.seekBar(g, tx, y + 38, textW - 40, 7, progress, false);
+		int seekW = scGuest ? textW : textW - 40;
+		McUi.seekBar(g, tx, y + 38, seekW, 7, progress, false);
 
 		McUi.drawIcon(g, IconPack.Kind.SPEAKER, tx, y + 52, 10, McUi.MUTED);
 		McUi.volumeBar(g, tx + 12, y + 53, 72, 7, state.volume());
 
-		int bx = x + WIDGET_W - 44;
-		McUi.button(g, bx, y + 48, 16, 16, false, true);
-		McUi.drawIcon(g, state.liked() ? IconPack.Kind.HEART_ON : IconPack.Kind.HEART, bx + 2, y + 50, 12,
-			state.liked() ? McUi.YANDEX : McUi.TEXT);
-		McUi.button(g, bx + 20, y + 48, 16, 16, false, true);
-		McUi.drawIcon(g, IconPack.Kind.CROSS, bx + 22, y + 50, 12, McUi.TEXT);
+		if (!scGuest) {
+			int bx = x + WIDGET_W - 44;
+			McUi.button(g, bx, y + 48, 16, 16, false, true);
+			McUi.drawIcon(g, state.liked() ? IconPack.Kind.HEART_ON : IconPack.Kind.HEART, bx + 2, y + 50, 12,
+				state.liked() ? McUi.YANDEX : McUi.TEXT);
+			McUi.button(g, bx + 20, y + 48, 16, 16, false, true);
+			McUi.drawIcon(g, IconPack.Kind.CROSS, bx + 22, y + 50, 12, McUi.TEXT);
+		}
 	}
 
 	/**
@@ -310,9 +372,10 @@ final class MusicScreen extends Screen {
 		int y = widgetY;
 		int tx = x + 68;
 		int textW = WIDGET_W - 78;
+		boolean scGuest = soundCloudGuest();
 		int seekX = tx;
 		int seekY = y + 38;
-		int seekW = textW - 40;
+		int seekW = scGuest ? textW : textW - 40;
 		if (mx >= seekX - 4 && mx <= seekX + seekW + 4 && my >= seekY - 8 && my <= seekY + 14) {
 			YaMusic.PLAYER.scrub((float) ((mx - seekX) / Math.max(1, seekW)));
 			return HIT_SEEK;
@@ -327,14 +390,16 @@ final class MusicScreen extends Screen {
 		if (drag) {
 			return HIT_NONE;
 		}
-		int bx = x + WIDGET_W - 44;
-		if (mx >= bx && mx < bx + 16 && my >= y + 48 && my < y + 64) {
-			YaMusic.PLAYER.likeCurrent();
-			return HIT_BUTTON;
-		}
-		if (mx >= bx + 20 && mx < bx + 36 && my >= y + 48 && my < y + 64) {
-			YaMusic.PLAYER.dislikeCurrent();
-			return HIT_BUTTON;
+		if (!scGuest) {
+			int bx = x + WIDGET_W - 44;
+			if (mx >= bx && mx < bx + 16 && my >= y + 48 && my < y + 64) {
+				YaMusic.PLAYER.likeCurrent();
+				return HIT_BUTTON;
+			}
+			if (mx >= bx + 20 && mx < bx + 36 && my >= y + 48 && my < y + 64) {
+				YaMusic.PLAYER.dislikeCurrent();
+				return HIT_BUTTON;
+			}
 		}
 		return allowMove && hitWidget(mx, my) ? HIT_BUTTON : HIT_NONE;
 	}
@@ -349,7 +414,12 @@ final class MusicScreen extends Screen {
 		this.refresh(state);
 		McUi.panel(g, this.x, this.y, PANEL_W, PANEL_H);
 
-		McUi.label(g, this.font, "Яндекс Музыка", this.contentLeft, this.y + 12, McUi.YANDEX, false);
+		String brand = switch (YaMusic.PLAYER.service()) {
+			case SPOTIFY -> "Spotify";
+			case SOUNDCLOUD -> "SoundCloud";
+			case YANDEX -> "Яндекс Музыка";
+		};
+		McUi.label(g, this.font, brand, this.contentLeft, this.y + 12, McUi.YANDEX, false);
 		String account = state.account() == null || state.account().isBlank() ? "гость" : state.account();
 		String subtitle = switch (state.status()) {
 			case READY -> account;
@@ -362,21 +432,30 @@ final class MusicScreen extends Screen {
 			this.contentLeft, this.y + 24, McUi.MUTED, false);
 		McUi.divider(g, this.x + 12, this.y + 36, PANEL_W - 24);
 
-		boolean auth = !YaMusic.PLAYER.loggedIn() || state.status() == Player.Status.NEED_AUTH;
+		boolean auth = !YaMusic.PLAYER.loggedIn()
+			|| state.status() == Player.Status.NEED_AUTH
+			|| state.status() == Player.Status.ERROR;
 		if (auth) {
-			McUi.inset(g, this.contentLeft, this.trackTop, this.contentW, TRACK_H);
+			McUi.inset(g, this.contentLeft, this.trackTop, this.contentW, AUTH_H);
 			YandexApi.DeviceCode code = state.deviceCode();
+			McUi.label(g, this.font, "Выбери сервис и войди", this.contentLeft + 10, this.trackTop + 10, McUi.TEXT, false);
+			String tip;
 			if (code != null) {
-				McUi.label(g, this.font, "Код: " + code.userCode() + " (скопирован)", this.contentLeft + 10, this.trackTop + 16, McUi.TEXT, false);
-				McUi.label(g, this.font, "Подтверди вход в браузере", this.contentLeft + 10, this.trackTop + 32, McUi.MUTED, false);
+				tip = "Код: " + code.userCode() + " · подтверди в браузере";
+			} else if (state.status() == Player.Status.ERROR && state.message() != null && !state.message().isBlank()) {
+				tip = state.message();
+			} else if (state.message() != null && !state.message().isBlank()
+				&& state.status() == Player.Status.NEED_AUTH) {
+				tip = state.message();
 			} else {
-				McUi.label(g, this.font, "Вход через браузер Яндекса", this.contentLeft + 10, this.trackTop + 16, McUi.TEXT, false);
-				McUi.label(g, this.font, "Без токенов и ручных конфигов", this.contentLeft + 10, this.trackTop + 32, McUi.MUTED, false);
+				tip = switch (YaMusic.PLAYER.service()) {
+					case SPOTIFY -> "Нужен Spotify Premium и открытый клиент";
+					case SOUNDCLOUD -> "Без приложения · звук сразу в моде";
+					case YANDEX -> "Яндекс · вход через браузер";
+				};
 			}
-			if (state.message() != null && !state.message().isBlank() && code == null) {
-				McUi.label(g, this.font, McUi.clip(this.font, state.message(), this.contentW - 20),
-					this.contentLeft + 10, this.trackTop + 52, McUi.YANDEX, false);
-			}
+			McUi.label(g, this.font, McUi.clip(this.font, tip, this.contentW - 20),
+				this.contentLeft + 10, this.trackTop + 26, McUi.MUTED, false);
 		} else if (state.ready() || state.status() == Player.Status.LOADING) {
 			McUi.inset(g, this.contentLeft, this.trackTop, this.contentW, TRACK_H);
 			McUi.cover(g, this.contentLeft + 8, this.trackTop + 11, COVER, state.art());
@@ -398,7 +477,7 @@ final class MusicScreen extends Screen {
 			McUi.inset(g, this.contentLeft, this.trackTop, this.contentW, TRACK_H);
 			McUi.label(g, this.font, statusText(state.status()), this.contentLeft + 10, this.trackTop + 18, McUi.TEXT, false);
 			String tip = state.message() == null || state.message().isBlank()
-				? "Выбери Любимое или Мою волну"
+				? (soundCloudGuest() ? "Открой Поиск и выбери трек" : "Выбери Любимое или Мою волну")
 				: state.message();
 			McUi.label(g, this.font, McUi.clip(this.font, tip, this.contentW - 20),
 				this.contentLeft + 10, this.trackTop + 34, McUi.MUTED, false);
@@ -407,7 +486,9 @@ final class MusicScreen extends Screen {
 			}
 		}
 
-		McUi.divider(g, this.x + 12, this.y + PANEL_H - 44, PANEL_W - 24);
+		if (!auth) {
+			McUi.divider(g, this.x + 12, this.y + PANEL_H - 44, PANEL_W - 24);
+		}
 		super.extractRenderState(g, n, n2, f);
 	}
 

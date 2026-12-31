@@ -12,7 +12,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,7 +23,10 @@ final class Player implements AutoCloseable {
 	private static final Path SHUFFLE_FILE = TOKEN_FILE.resolveSibling("yamusic-shuffle.txt");
 
 	private final YandexApi api;
+	private final SpotifyApi spotify = new SpotifyApi();
+	private final SoundCloudApi soundcloud = new SoundCloudApi();
 	private final AudioEngine audio = new AudioEngine();
+	private volatile SoundCloudPlayer scPlayer;
 	private final ArrayBlockingQueue<Action> actions = new ArrayBlockingQueue<>(8);
 	private final AtomicBoolean running = new AtomicBoolean();
 	private final AtomicInteger generation = new AtomicInteger();
@@ -43,7 +45,90 @@ final class Player implements AutoCloseable {
 	private volatile List<YandexApi.Track> pendingSearchQueue = List.of();
 	private volatile int pendingSearchIndex;
 	private volatile boolean shuffle;
+	private volatile boolean remotePlaying;
+	private volatile long remotePosMs;
+	private volatile long remotePosSampledAt;
+	private volatile String remoteTrackId = "";
+	/** Consecutive SoundCloud play failures — capped so UI does not skip forever. */
+	private int scFailStreak;
+	/** SoundCloud currently playing through {@link AudioEngine} (progressive MP3). */
+	private volatile boolean scUsesAudio;
 	private Thread worker;
+	private Thread spotifyPoller;
+
+	boolean usingSpotify() {
+		return LyricSettings.musicService == MusicService.SPOTIFY;
+	}
+
+	boolean usingSoundCloud() {
+		return LyricSettings.musicService == MusicService.SOUNDCLOUD;
+	}
+
+	SpotifyApi spotify() {
+		return spotify;
+	}
+
+	MusicService service() {
+		return LyricSettings.musicService;
+	}
+
+	private String activeAccount() {
+		if (usingSpotify()) {
+			return spotify.accountName();
+		}
+		if (usingSoundCloud()) {
+			return soundcloud.accountName();
+		}
+		return api.accountName();
+	}
+
+	private String authHint() {
+		return switch (LyricSettings.musicService) {
+			case SPOTIFY -> spotify.hasClientId()
+				? "Войди в Spotify"
+				: "Укажи Client ID в config/yamusic-spotify-client.txt";
+			case SOUNDCLOUD -> "Нажми «Войти через SoundCloud»";
+			case YANDEX -> "Войди в Яндекс Музыку";
+		};
+	}
+
+	synchronized void switchService(MusicService next) {
+		if (next == null) {
+			next = MusicService.YANDEX;
+		}
+		MusicService prev = LyricSettings.musicService;
+		if (prev == next) {
+			if (!loggedIn()) {
+				publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+			}
+			return;
+		}
+		if (prev == MusicService.SOUNDCLOUD) {
+			soundcloud.logout();
+		}
+		LyricSettings.musicService = next;
+		LyricSettings.save();
+		audio.stop();
+		stopSc();
+		remotePlaying = false;
+		queue = List.of();
+		index = -1;
+		waveSession = null;
+		wavePlayed.clear();
+		pendingCode = null;
+		generation.incrementAndGet();
+		actions.clear();
+		statusMessage = switch (next) {
+			case SPOTIFY -> "Spotify: звук из приложения Spotify (Premium)";
+			case SOUNDCLOUD -> "SoundCloud: воспроизведение в моде";
+			case YANDEX -> "";
+		};
+		if (loggedIn()) {
+			actions.offer(Action.RELOAD);
+		} else {
+			publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+		}
+	}
 
 	Player() {
 		String saved = null;
@@ -76,14 +161,86 @@ final class Player implements AutoCloseable {
 		audio.onFinished(() -> actions.offer(Action.NEXT));
 	}
 
+	private SoundCloudPlayer sc() {
+		SoundCloudPlayer p = scPlayer;
+		if (p == null) {
+			synchronized (this) {
+				p = scPlayer;
+				if (p == null) {
+					p = new SoundCloudPlayer();
+					p.onFinished(() -> actions.offer(Action.NEXT));
+					p.setVolume(audio.volume());
+					scPlayer = p;
+				}
+			}
+		}
+		return p;
+	}
+
+	private void stopSc() {
+		scUsesAudio = false;
+		SoundCloudPlayer p = scPlayer;
+		if (p != null) {
+			p.stop();
+		}
+	}
+
+	private boolean scActive() {
+		if (scUsesAudio) {
+			return audio.active();
+		}
+		SoundCloudPlayer p = scPlayer;
+		return p != null && p.active();
+	}
+
+	private boolean scPlaying() {
+		if (scUsesAudio) {
+			return audio.playing();
+		}
+		SoundCloudPlayer p = scPlayer;
+		return p != null && p.playing();
+	}
+
 	State state() {
 		YandexApi.Track track = current();
 		CoverArt art = state.art();
-		boolean playing = audio.playing();
-		long position = scrubMs != null ? scrubMs : (audio.active() ? audio.positionMs() : 0L);
-		long duration = track != null ? Math.max(track.durationMs(), audio.durationMs()) : 0L;
-		boolean liked = track != null && api.isLiked(track.id());
+		boolean playing;
+		long position;
+		long duration;
+		if (usingSpotify()) {
+			playing = remotePlaying;
+			if (scrubMs != null) {
+				position = scrubMs;
+			} else if (remotePlaying) {
+				position = remotePosMs + Math.max(0L, System.currentTimeMillis() - remotePosSampledAt);
+			} else {
+				position = remotePosMs;
+			}
+			duration = track != null ? track.durationMs() : state.duration();
+			if (duration > 0L) {
+				position = Math.clamp(position, 0L, duration);
+			}
+		} else if (usingSoundCloud()) {
+			if (scUsesAudio) {
+				playing = audio.playing();
+				position = scrubMs != null ? scrubMs : (audio.active() ? audio.positionMs() : 0L);
+				duration = track != null ? Math.max(track.durationMs(), audio.durationMs()) : 0L;
+			} else {
+				SoundCloudPlayer scp = scPlayer;
+				playing = scp != null && scp.playing();
+				position = scrubMs != null ? scrubMs : (scp != null && scp.active() ? scp.positionMs() : 0L);
+				duration = track != null
+					? Math.max(track.durationMs(), scp != null ? scp.durationMs() : 0L)
+					: 0L;
+			}
+		} else {
+			playing = audio.playing();
+			position = scrubMs != null ? scrubMs : (audio.active() ? audio.positionMs() : 0L);
+			duration = track != null ? Math.max(track.durationMs(), audio.durationMs()) : 0L;
+		}
+		boolean liked = track != null && isLiked(track.id());
 		float volume = audio.volume();
+		String account = activeAccount();
 		if (state.status() == Status.READY && track != null) {
 			return new State(
 				Status.READY,
@@ -95,7 +252,7 @@ final class Player implements AutoCloseable {
 				duration,
 				System.nanoTime(),
 				art,
-				api.accountName(),
+				account,
 				pendingCode,
 				statusMessage,
 				liked,
@@ -112,12 +269,22 @@ final class Player implements AutoCloseable {
 			0L,
 			System.nanoTime(),
 			state.art(),
-			api.accountName(),
+			account,
 			pendingCode,
 			statusMessage,
 			liked,
 			volume
 		);
+	}
+
+	private boolean isLiked(String trackId) {
+		if (usingSpotify()) {
+			return spotify.isLiked(trackId);
+		}
+		if (usingSoundCloud()) {
+			return soundcloud.isLiked(trackId);
+		}
+		return api.isLiked(trackId);
 	}
 
 	boolean refused() {
@@ -129,6 +296,12 @@ final class Player implements AutoCloseable {
 	}
 
 	boolean loggedIn() {
+		if (usingSpotify()) {
+			return spotify.loggedIn();
+		}
+		if (usingSoundCloud()) {
+			return soundcloud.loggedIn();
+		}
 		return api.loggedIn();
 	}
 
@@ -146,7 +319,7 @@ final class Player implements AutoCloseable {
 			Files.writeString(MODE_FILE, source.name());
 		} catch (IOException ignored) {
 		}
-		if (!api.loggedIn()) {
+		if (!loggedIn()) {
 			return;
 		}
 		// Re-click «Моя волна» always starts a fresh shuffled wave session.
@@ -188,6 +361,18 @@ final class Player implements AutoCloseable {
 
 	/** Blocking API search — call off the render thread. */
 	List<YandexApi.Track> searchTracks(String query) throws Exception {
+		if (usingSpotify()) {
+			if (!spotify.loggedIn()) {
+				throw new IOException("Нужен вход в Spotify");
+			}
+			return spotify.searchTracks(query, 20);
+		}
+		if (usingSoundCloud()) {
+			if (!soundcloud.loggedIn()) {
+				throw new IOException("Нужен вход в SoundCloud");
+			}
+			return soundcloud.searchTracks(query, 20);
+		}
 		if (!api.loggedIn()) {
 			if (api.token() != null) {
 				api.verify();
@@ -217,6 +402,7 @@ final class Player implements AutoCloseable {
 		}
 		int gen = generation.incrementAndGet();
 		audio.stop();
+		stopSc();
 		mode = Source.SEARCH;
 		waveSession = null;
 		queue = tracks;
@@ -227,7 +413,7 @@ final class Player implements AutoCloseable {
 
 	/** Re-fetch queue after a connection / API error. */
 	void retry() {
-		if (!api.loggedIn()) {
+		if (!loggedIn()) {
 			actions.offer(Action.LOGIN_CODE);
 			return;
 		}
@@ -241,8 +427,6 @@ final class Player implements AutoCloseable {
 	}
 
 	void startBrowserLogin() {
-		// Official Yandex Music OAuth app has no localhost Callback URL,
-		// so browser login uses the device-code flow (opens ya.ru/device).
 		actions.offer(Action.LOGIN_CODE);
 	}
 
@@ -256,14 +440,36 @@ final class Player implements AutoCloseable {
 
 	void setVolume(float value) {
 		audio.setVolume(value);
+		SoundCloudPlayer scp = scPlayer;
+		if (scp != null) {
+			scp.setVolume(value);
+		}
 		try {
 			Files.writeString(VOLUME_FILE, Float.toString(audio.volume()));
 		} catch (IOException ignored) {
 		}
+		if (usingSpotify() && spotify.loggedIn()) {
+			try {
+				spotify.setVolumePercent(Math.round(audio.volume() * 100f));
+			} catch (Exception ignored) {
+			}
+		}
 	}
 
 	private long durationForSeek() {
-		long dur = Math.max(audio.durationMs(), state.duration());
+		long dur = state.duration();
+		if (usingSoundCloud()) {
+			if (scUsesAudio) {
+				dur = Math.max(audio.durationMs(), dur);
+			} else {
+				SoundCloudPlayer scp = scPlayer;
+				if (scp != null) {
+					dur = Math.max(scp.durationMs(), dur);
+				}
+			}
+		} else if (!usingSpotify()) {
+			dur = Math.max(audio.durationMs(), dur);
+		}
 		YandexApi.Track track = current();
 		if (track != null) {
 			dur = Math.max(dur, track.durationMs());
@@ -281,7 +487,7 @@ final class Player implements AutoCloseable {
 
 	/** Live preview while dragging the progress bar (no decode restart yet). */
 	void scrub(float progress) {
-		if (!audio.active()) {
+		if (!canSeek()) {
 			return;
 		}
 		scrubMs = msFromProgress(progress);
@@ -291,7 +497,25 @@ final class Player implements AutoCloseable {
 	void scrubEnd() {
 		Long ms = scrubMs;
 		scrubMs = null;
-		if (ms == null || !audio.active()) {
+		if (ms == null || !canSeek()) {
+			return;
+		}
+		if (usingSpotify()) {
+			try {
+				spotify.seek(ms);
+				remotePosMs = ms;
+				remotePosSampledAt = System.currentTimeMillis();
+			} catch (Exception e) {
+				statusMessage = e.getMessage() == null ? "Seek ошибка" : e.getMessage();
+			}
+			return;
+		}
+		if (usingSoundCloud()) {
+			if (scUsesAudio) {
+				audio.seek(ms);
+			} else {
+				sc().seek(ms);
+			}
 			return;
 		}
 		audio.seek(ms);
@@ -299,18 +523,49 @@ final class Player implements AutoCloseable {
 
 	/** Click-to-seek (or set scrub preview + commit in one go). */
 	void seek(float progress) {
-		if (!audio.active()) {
+		if (!canSeek()) {
 			return;
 		}
 		scrubMs = null;
-		audio.seek(msFromProgress(progress));
+		long ms = msFromProgress(progress);
+		if (usingSpotify()) {
+			try {
+				spotify.seek(ms);
+				remotePosMs = ms;
+				remotePosSampledAt = System.currentTimeMillis();
+			} catch (Exception e) {
+				statusMessage = e.getMessage() == null ? "Seek ошибка" : e.getMessage();
+			}
+			return;
+		}
+		if (usingSoundCloud()) {
+			if (scUsesAudio) {
+				audio.seek(ms);
+			} else {
+				sc().seek(ms);
+			}
+			return;
+		}
+		audio.seek(ms);
 	}
 
 	boolean canSeek() {
+		if (usingSpotify()) {
+			return state.status() == Status.READY && durationForSeek() > 0L;
+		}
+		if (usingSoundCloud()) {
+			return scActive() && durationForSeek() > 0L;
+		}
 		return audio.active() && durationForSeek() > 0L;
 	}
 
 	byte[] fetchCover(String coverUrl) throws Exception {
+		if (usingSpotify()) {
+			return spotify.downloadCover(coverUrl);
+		}
+		if (usingSoundCloud()) {
+			return soundcloud.downloadCover(coverUrl);
+		}
 		return api.downloadCover(coverUrl);
 	}
 
@@ -327,11 +582,56 @@ final class Player implements AutoCloseable {
 			return;
 		}
 		worker = Thread.ofPlatform().daemon().name("YaMusic player").start(this::loop);
-		if (api.token() != null) {
+		ensureSpotifyPoller();
+		if (usingSpotify()) {
+			if (spotify.loggedIn()) {
+				actions.offer(Action.RELOAD);
+			} else {
+				publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+			}
+		} else if (usingSoundCloud()) {
+			if (soundcloud.loggedIn()) {
+				actions.offer(Action.RELOAD);
+			} else {
+				publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+			}
+		} else if (api.token() != null) {
 			actions.offer(Action.RELOAD);
 		} else {
 			publish(State.empty(Status.NEED_AUTH));
 		}
+	}
+
+	private void ensureSpotifyPoller() {
+		if (spotifyPoller != null && spotifyPoller.isAlive()) {
+			return;
+		}
+		spotifyPoller = Thread.ofPlatform().daemon().name("YaMusic spotify poll").start(() -> {
+			while (running.get()) {
+				try {
+					Thread.sleep(900L);
+					if (!usingSpotify() || !spotify.loggedIn() || state.status() != Status.READY) {
+						continue;
+					}
+					SpotifyApi.Playback pb = spotify.currentlyPlaying();
+					remotePlaying = pb.playing();
+					remotePosMs = pb.positionMs();
+					remotePosSampledAt = System.currentTimeMillis();
+					YandexApi.Track cur = current();
+					if (cur != null && !pb.trackId().isEmpty() && !pb.trackId().equals(cur.id())
+						&& remoteTrackId.equals(cur.id())) {
+						// Spotify moved on — follow with next in our queue.
+						actions.offer(Action.NEXT);
+					}
+					if (cur != null && pb.durationMs() > 0L && pb.positionMs() >= pb.durationMs() - 600L && !pb.playing()) {
+						actions.offer(Action.NEXT);
+					}
+				} catch (InterruptedException e) {
+					return;
+				} catch (Exception ignored) {
+				}
+			}
+		});
 	}
 
 	private void loop() {
@@ -348,13 +648,16 @@ final class Player implements AutoCloseable {
 					case LIKE -> like(true);
 					case DISLIKE -> like(false);
 					case PLAY_CURRENT -> {
-						if (index >= 0 && index < queue.size() && !audio.active()) {
+						boolean idle = usingSpotify()
+							? !remotePlaying
+							: usingSoundCloud() ? !scActive() : !audio.active();
+						if (index >= 0 && index < queue.size() && idle) {
 							loadIndex(index, generation.get(), true);
 						}
 					}
 					case PLAY_SEARCH -> playPendingSearch();
 				}
-				if (api.loggedIn() && pendingCode != null) {
+				if (!usingSpotify() && api.loggedIn() && pendingCode != null) {
 					pendingCode = null;
 					statusMessage = "";
 					if (queue.isEmpty()) {
@@ -365,17 +668,52 @@ final class Player implements AutoCloseable {
 				return;
 			} catch (Exception e) {
 				LOG.warn("Player loop error", e);
-				statusMessage = e.getMessage() == null ? "Ошибка" : e.getMessage();
+				statusMessage = shortError(e);
 				publish(State.empty(Status.ERROR).withMessage(statusMessage));
 			}
 		}
 	}
 
 	private void beginCodeLogin() throws Exception {
+		if (usingSpotify()) {
+			pendingCode = null;
+			if (!spotify.hasClientId()) {
+				statusMessage = "Сначала впиши Client ID в config/yamusic-spotify-client.txt";
+				publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
+				Util.openUrl("https://developer.spotify.com/dashboard");
+				return;
+			}
+			statusMessage = "Открой браузер и подтверди Spotify…";
+			publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
+			boolean ok = spotify.beginBrowserLogin();
+			if (ok) {
+				statusMessage = "Spotify подключён";
+				actions.offer(Action.RELOAD);
+			} else {
+				statusMessage = "Вход Spotify отменён";
+				publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
+			}
+			return;
+		}
+		if (usingSoundCloud()) {
+			pendingCode = null;
+			statusMessage = "Подключаю SoundCloud…";
+			publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
+			boolean ok = soundcloud.beginBrowserLogin();
+			if (ok) {
+				statusMessage = "SoundCloud готов";
+				actions.offer(Action.RELOAD);
+			} else {
+				statusMessage = "Не удалось подключить SoundCloud";
+				publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
+			}
+			return;
+		}
 		api.cancelCodeLogin();
 		pendingCode = api.beginDeviceLogin();
-		Util.copyText(pendingCode.userCode());
-		statusMessage = "Жду подтверждение в браузере…";
+		String code = pendingCode.userCode();
+		Util.copyText(code);
+		statusMessage = "Код " + code + " скопирован — вставь в браузере";
 		publish(State.empty(Status.NEED_AUTH).withMessage(statusMessage));
 		Util.openUrl(deviceLoginUrl(pendingCode));
 		Thread.ofVirtual().name("YaMusic wait login").start(() -> {
@@ -413,8 +751,20 @@ final class Player implements AutoCloseable {
 	private void doLogout() {
 		generation.incrementAndGet();
 		audio.stop();
-		api.logout();
-		api.cancelCodeLogin();
+		stopSc();
+		remotePlaying = false;
+		if (usingSpotify()) {
+			spotify.logout();
+		} else if (usingSoundCloud()) {
+			soundcloud.logout();
+		} else {
+			api.logout();
+			api.cancelCodeLogin();
+			try {
+				Files.deleteIfExists(TOKEN_FILE);
+			} catch (IOException ignored) {
+			}
+		}
 		queue = List.of();
 		index = -1;
 		waveSession = null;
@@ -422,24 +772,48 @@ final class Player implements AutoCloseable {
 		pendingCode = null;
 		statusMessage = "";
 		LyricOverlay.clear();
-		try {
-			Files.deleteIfExists(TOKEN_FILE);
-		} catch (IOException ignored) {
-		}
 		publish(State.empty(Status.NEED_AUTH));
 	}
 
 	private void reload() throws Exception {
 		int gen = generation.incrementAndGet();
 		audio.stop();
+		stopSc();
+		remotePlaying = false;
 		publish(State.empty(Status.LOADING).withMessage("Загружаю…"));
-		if (api.token() != null && !api.loggedIn()) {
-			api.verify();
-			saveToken();
-		}
-		if (!api.loggedIn()) {
-			publish(State.empty(Status.NEED_AUTH));
-			return;
+		if (usingSpotify()) {
+			if (!spotify.loggedIn()) {
+				try {
+					spotify.verify();
+				} catch (Exception ignored) {
+				}
+			}
+			if (!spotify.loggedIn()) {
+				publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+				return;
+			}
+			spotify.verify();
+		} else if (usingSoundCloud()) {
+			if (!soundcloud.loggedIn()) {
+				try {
+					soundcloud.verify();
+				} catch (Exception ignored) {
+				}
+			}
+			if (!soundcloud.loggedIn()) {
+				publish(State.empty(Status.NEED_AUTH).withMessage(authHint()));
+				return;
+			}
+			soundcloud.verify();
+		} else {
+			if (api.token() != null && !api.loggedIn()) {
+				api.verify();
+				saveToken();
+			}
+			if (!api.loggedIn()) {
+				publish(State.empty(Status.NEED_AUTH));
+				return;
+			}
 		}
 		pendingCode = null;
 		List<YandexApi.Track> tracks;
@@ -450,13 +824,17 @@ final class Player implements AutoCloseable {
 			List<String> avoid = waveExclude;
 			waveExclude = List.of();
 			wavePlayed.clear();
-			YandexApi.WaveBatch batch = api.startWave(avoid.isEmpty() ? null : avoid);
+			YandexApi.WaveBatch batch = usingSpotify()
+				? spotify.startWave(avoid.isEmpty() ? null : avoid)
+				: usingSoundCloud()
+					? soundcloud.startWave(avoid.isEmpty() ? null : avoid)
+					: api.startWave(avoid.isEmpty() ? null : avoid);
 			waveSession = batch.sessionId();
 			List<YandexApi.Track> raw = new ArrayList<>(batch.tracks());
 			if (!avoid.isEmpty() && raw.size() > 1) {
 				List<YandexApi.Track> filtered = new ArrayList<>();
 				for (YandexApi.Track t : raw) {
-					if (!avoid.contains(t.fullId())) {
+					if (!avoid.contains(t.fullId()) && !avoid.contains(t.id())) {
 						filtered.add(t);
 					}
 				}
@@ -466,10 +844,14 @@ final class Player implements AutoCloseable {
 			}
 			Collections.shuffle(raw, ThreadLocalRandom.current());
 			tracks = raw;
-			statusMessage = "Волна обновлена";
+			statusMessage = usingSpotify()
+				? "Радио Spotify обновлено"
+				: usingSoundCloud() ? "Радио SoundCloud обновлено" : "Волна обновлена";
 		} else {
 			waveSession = null;
-			tracks = api.likedTracks();
+			tracks = usingSpotify()
+				? spotify.likedTracks()
+				: usingSoundCloud() ? soundcloud.likedTracks() : api.likedTracks();
 		}
 		if (generation.get() != gen) {
 			return;
@@ -481,26 +863,28 @@ final class Player implements AutoCloseable {
 			publish(State.empty(Status.EMPTY).withMessage(statusMessage));
 			return;
 		}
-		// Only prepare metadata in menus; audio starts in-world or via play button.
-		loadIndex(index, gen, shouldAutoplay());
+		// After login / reload always land on pause — user presses play.
+		loadIndex(index, gen, false);
 	}
 
-	/** True when the player is already inside a world (not the title screen). */
-	private static boolean shouldAutoplay() {
-		Minecraft mc = Minecraft.getInstance();
-		return mc != null && mc.player != null && mc.level != null;
+	/** Whether to keep audio running across skip/dislike (never auto-start on login). */
+	private boolean keepPlaybackGoing() {
+		return remotePlaying || audio.active() || audio.playing() || scActive() || scPlaying();
 	}
 
 	void onEnteredWorld() {
-		if (!api.loggedIn() || queue.isEmpty() || audio.active()) {
-			return;
-		}
-		actions.offer(Action.PLAY_CURRENT);
+		// Re-entering a world must not resume — leave the track paused.
 	}
 
 	void onLeftWorld() {
+		boolean was = audio.active() || scActive();
 		if (audio.active()) {
 			audio.stop();
+		}
+		if (scActive()) {
+			stopSc();
+		}
+		if (was) {
 			YandexApi.Track track = current();
 			if (track != null && state.status() == Status.READY) {
 				publish(new State(
@@ -513,10 +897,10 @@ final class Player implements AutoCloseable {
 					track.durationMs(),
 					System.nanoTime(),
 					state.art(),
-					api.accountName(),
+					activeAccount(),
 					null,
 					"",
-					api.isLiked(track.id()),
+					isLiked(track.id()),
 					audio.volume()
 				));
 			}
@@ -524,7 +908,43 @@ final class Player implements AutoCloseable {
 	}
 
 	private void togglePlay() throws Exception {
-		if (!api.loggedIn()) {
+		if (!loggedIn()) {
+			return;
+		}
+		if (usingSpotify()) {
+			if (remotePlaying) {
+				spotify.pause();
+				remotePlaying = false;
+				return;
+			}
+			if (index >= 0 && index < queue.size() && remoteTrackId.equals(queue.get(index).id())
+				&& remotePosMs > 0L) {
+				spotify.resume();
+				remotePlaying = true;
+				remotePosSampledAt = System.currentTimeMillis();
+				return;
+			}
+			if (index >= 0 && index < queue.size()) {
+				loadIndex(index, generation.get(), true);
+			} else {
+				actions.offer(Action.RELOAD);
+			}
+			return;
+		}
+		if (usingSoundCloud()) {
+			if (!scActive()) {
+				if (index >= 0 && index < queue.size()) {
+					loadIndex(index, generation.get(), true);
+				} else {
+					actions.offer(Action.RELOAD);
+				}
+				return;
+			}
+			if (scUsesAudio) {
+				audio.toggle();
+			} else {
+				sc().toggle();
+			}
 			return;
 		}
 		if (!audio.active()) {
@@ -540,15 +960,27 @@ final class Player implements AutoCloseable {
 
 	private void like(boolean love) throws Exception {
 		YandexApi.Track track = current();
-		if (track == null || !api.loggedIn()) {
+		if (track == null || !loggedIn()) {
 			return;
 		}
 		if (love) {
-			boolean next = !api.isLiked(track.id());
-			api.setLiked(track.id(), next);
+			boolean next = !isLiked(track.id());
+			if (usingSpotify()) {
+				spotify.setLiked(track.id(), next);
+			} else if (usingSoundCloud()) {
+				soundcloud.setLiked(track.id(), next);
+			} else {
+				api.setLiked(track.id(), next);
+			}
 			statusMessage = next ? "Добавлено в любимое" : "Убрано из любимого";
 		} else {
-			api.dislike(track.id());
+			if (usingSpotify()) {
+				spotify.dislike(track.id());
+			} else if (usingSoundCloud()) {
+				soundcloud.dislike(track.id());
+			} else {
+				api.dislike(track.id());
+			}
 			statusMessage = "Дизлайк";
 			if (mode == Source.LIKED) {
 				List<YandexApi.Track> trimmed = new ArrayList<>(queue);
@@ -556,12 +988,14 @@ final class Player implements AutoCloseable {
 				queue = List.copyOf(trimmed);
 				if (queue.isEmpty()) {
 					audio.stop();
+					stopSc();
+					remotePlaying = false;
 					index = -1;
 					publish(State.empty(Status.EMPTY).withMessage("Нет любимых треков"));
 					return;
 				}
 				int gen = generation.incrementAndGet();
-				loadIndex(Math.min(index, queue.size() - 1), gen, shouldAutoplay());
+				loadIndex(Math.min(index, queue.size() - 1), gen, keepPlaybackGoing());
 			} else {
 				skip(1);
 			}
@@ -570,16 +1004,16 @@ final class Player implements AutoCloseable {
 
 	private void skip(int delta) throws Exception {
 		if (queue.isEmpty()) {
-			if (api.loggedIn()) {
+			if (loggedIn()) {
 				reload();
 			}
 			return;
 		}
 		int gen = generation.incrementAndGet();
-		boolean keepPlaying = shouldAutoplay() || audio.active() || audio.playing();
+		boolean keepPlaying = keepPlaybackGoing();
 		if (shuffle && queue.size() > 1 && delta != 0) {
 			if (mode == Source.WAVE && wavePlayed.size() >= Math.max(1, queue.size() - 1)) {
-				List<YandexApi.Track> more = api.moreWave(waveSession, List.copyOf(wavePlayed)).tracks();
+				List<YandexApi.Track> more = moreWaveTracks();
 				if (!more.isEmpty()) {
 					List<YandexApi.Track> extended = new ArrayList<>(queue);
 					extended.addAll(more);
@@ -599,7 +1033,7 @@ final class Player implements AutoCloseable {
 		}
 		int next = index + delta;
 		if (mode == Source.WAVE && next >= queue.size()) {
-			List<YandexApi.Track> more = api.moreWave(waveSession, List.copyOf(wavePlayed)).tracks();
+			List<YandexApi.Track> more = moreWaveTracks();
 			if (!more.isEmpty()) {
 				List<YandexApi.Track> extended = new ArrayList<>(queue);
 				extended.addAll(more);
@@ -621,6 +1055,41 @@ final class Player implements AutoCloseable {
 		loadIndex(next, gen, keepPlaying);
 	}
 
+	private static String shortError(Throwable e) {
+		Throwable c = e;
+		while (c.getCause() != null && c.getCause() != c) {
+			c = c.getCause();
+		}
+		String msg = c.getMessage();
+		if (msg == null || msg.isBlank()) {
+			msg = e.getMessage();
+		}
+		if (msg == null || msg.isBlank()) {
+			return "Ошибка";
+		}
+		if (msg.contains("FriendlyException") || msg.startsWith("com.")) {
+			int colon = msg.lastIndexOf(':');
+			if (colon > 0 && colon + 1 < msg.length()) {
+				msg = msg.substring(colon + 1).strip();
+			}
+		}
+		if (msg.length() > 72) {
+			msg = msg.substring(0, 69) + "…";
+		}
+		return msg;
+	}
+
+	private List<YandexApi.Track> moreWaveTracks() throws Exception {
+		List<String> played = List.copyOf(wavePlayed);
+		if (usingSpotify()) {
+			return spotify.moreWave(waveSession, played).tracks();
+		}
+		if (usingSoundCloud()) {
+			return soundcloud.moreWave(waveSession, played).tracks();
+		}
+		return api.moreWave(waveSession, played).tracks();
+	}
+
 	private void loadIndex(int nextIndex, int gen, boolean startAudio) throws Exception {
 		if (nextIndex < 0 || nextIndex >= queue.size() || generation.get() != gen) {
 			return;
@@ -628,6 +1097,7 @@ final class Player implements AutoCloseable {
 		YandexApi.Track track = queue.get(nextIndex);
 		index = nextIndex;
 		statusMessage = "Загрузка…";
+		String account = activeAccount();
 		publish(new State(
 			Status.LOADING,
 			mode,
@@ -638,15 +1108,15 @@ final class Player implements AutoCloseable {
 			track.durationMs(),
 			System.nanoTime(),
 			null,
-			api.accountName(),
+			account,
 			null,
 			statusMessage,
-			api.isLiked(track.id()),
+			isLiked(track.id()),
 			audio.volume()
 		));
 		CoverArt art = null;
 		try {
-			byte[] cover = api.downloadCover(track.coverUrl());
+			byte[] cover = fetchCover(track.coverUrl());
 			if (cover != null) {
 				art = CoverArt.decode(cover);
 			}
@@ -658,9 +1128,12 @@ final class Player implements AutoCloseable {
 		if (mode == Source.WAVE && startAudio) {
 			wavePlayed.add(track.fullId());
 		}
-		LyricOverlay.request(api, track);
+		LyricOverlay.request(usingSpotify() || usingSoundCloud() ? null : api, track);
 		if (!startAudio) {
 			statusMessage = "";
+			remotePlaying = false;
+			remoteTrackId = track.id();
+			remotePosMs = 0L;
 			publish(new State(
 				Status.READY,
 				mode,
@@ -671,12 +1144,113 @@ final class Player implements AutoCloseable {
 				track.durationMs(),
 				System.nanoTime(),
 				art,
-				api.accountName(),
+				account,
 				null,
-				"",
-				api.isLiked(track.id()),
+				usingSpotify() ? "Spotify Connect" : "",
+				isLiked(track.id()),
 				audio.volume()
 			));
+			return;
+		}
+		if (usingSpotify()) {
+			audio.stop();
+			stopSc();
+			spotify.playTrack(track.id());
+			remotePlaying = true;
+			remoteTrackId = track.id();
+			remotePosMs = 0L;
+			remotePosSampledAt = System.currentTimeMillis();
+			statusMessage = "";
+			publish(new State(
+				Status.READY,
+				mode,
+				track.title(),
+				track.artist(),
+				true,
+				0L,
+				track.durationMs(),
+				System.nanoTime(),
+				art,
+				account,
+				null,
+				"",
+				isLiked(track.id()),
+				audio.volume()
+			));
+			return;
+		}
+		if (usingSoundCloud()) {
+			stopSc();
+			audio.stop();
+			scUsesAudio = false;
+			if (generation.get() != gen) {
+				return;
+			}
+			try {
+				byte[] data = soundcloud.downloadAudio(track.id());
+				if (generation.get() != gen) {
+					return;
+				}
+				if (data == null || data.length < 64) {
+					throw new IOException("SoundCloud: пустой аудиофайл");
+				}
+				boolean mp3 = (data.length >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3')
+					|| (data.length >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xE0) == 0xE0);
+				if (mp3) {
+					scUsesAudio = true;
+					audio.play(data, track.durationMs());
+				} else {
+					sc().playBytes(data, track.durationMs());
+				}
+				scFailStreak = 0;
+				statusMessage = "";
+				publish(new State(
+					Status.READY,
+					mode,
+					track.title(),
+					track.artist(),
+					true,
+					0L,
+					track.durationMs(),
+					System.nanoTime(),
+					art,
+					account,
+					null,
+					"",
+					isLiked(track.id()),
+					audio.volume()
+				));
+			} catch (Exception e) {
+				LOG.warn("SoundCloud play failed for {}: {}", track.id(), e.toString());
+				statusMessage = shortError(e);
+				scFailStreak++;
+				scUsesAudio = false;
+				// At most one auto-skip — never spin the queue.
+				if (scFailStreak <= 1 && queue.size() > 1 && generation.get() == gen) {
+					int next = (nextIndex + 1) % queue.size();
+					if (next != nextIndex) {
+						loadIndex(next, gen, true);
+						return;
+					}
+				}
+				scFailStreak = 0;
+				publish(new State(
+					Status.READY,
+					mode,
+					track.title(),
+					track.artist(),
+					false,
+					0L,
+					track.durationMs(),
+					System.nanoTime(),
+					art,
+					account,
+					null,
+					statusMessage,
+					isLiked(track.id()),
+					audio.volume()
+				));
+			}
 			return;
 		}
 		byte[] mp3 = api.downloadTrack(track.id());
@@ -694,10 +1268,10 @@ final class Player implements AutoCloseable {
 			track.durationMs(),
 			System.nanoTime(),
 			art,
-			api.accountName(),
+			account,
 			null,
 			"",
-			api.isLiked(track.id()),
+			isLiked(track.id()),
 			audio.volume()
 		));
 		audio.play(mp3, track.durationMs());
@@ -725,9 +1299,18 @@ final class Player implements AutoCloseable {
 		running.set(false);
 		generation.incrementAndGet();
 		api.cancelCodeLogin();
+		spotify.cancelLogin();
+		soundcloud.cancelLogin();
 		audio.close();
+		SoundCloudPlayer scp = scPlayer;
+		if (scp != null) {
+			scp.close();
+		}
 		if (worker != null) {
 			worker.interrupt();
+		}
+		if (spotifyPoller != null) {
+			spotifyPoller.interrupt();
 		}
 	}
 

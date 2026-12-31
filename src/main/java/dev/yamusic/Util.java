@@ -4,6 +4,7 @@ import java.awt.Desktop;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.net.URI;
+import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,11 +37,31 @@ final class Util {
 		}
 	}
 
+	/** Copy to system clipboard; prefers Minecraft's clipboard (works off the AWT EDT). */
 	static void copyText(String text) {
+		if (text == null || text.isEmpty()) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> {
+				try {
+					mc.keyboardHandler.setClipboard(text);
+				} catch (Exception e) {
+					LOG.debug("MC clipboard failed", e);
+					awtCopy(text);
+				}
+			});
+			return;
+		}
+		awtCopy(text);
+	}
+
+	private static void awtCopy(String text) {
 		try {
 			Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
 		} catch (Exception e) {
-			LOG.debug("clipboard failed", e);
+			LOG.debug("AWT clipboard failed", e);
 		}
 	}
 }

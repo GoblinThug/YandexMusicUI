@@ -330,7 +330,6 @@ final class LyricWorld {
 			return 0;
 		}
 
-		float bob = (float) (Math.sin(now / 900.0 + inst.number) * 0.07);
 		float scale = size * scaleMul;
 		int argb = withAlpha(colorRgb(state), alpha);
 		Matrix4f billboard = new Matrix4f().rotation((Quaternionfc) faceCam);
@@ -341,11 +340,17 @@ final class LyricWorld {
 		float lineStep = 12f;
 
 		pose.pushPose();
-		pose.translate(dx, dy + bob + yOff, dz);
+		pose.translate(dx, dy + yOff, dz);
 		pose.mulPose((Matrix4fc) billboard);
 		pose.scale(0.025f * lineScale, -0.025f * lineScale, 0.025f * lineScale);
 		Matrix4f frozen = new Matrix4f((Matrix4fc) pose.last().pose());
 		pose.popPose();
+
+		// Glyph layers must sit on different depths — same-plane outline/shadow Z-fights
+		// and looks like the text is flickering / jittering.
+		final float zShadow = -0.06f;
+		final float zOutline = -0.03f;
+		final float zMain = 0.02f;
 
 		int submits = 0;
 		for (int i = 0; i < lines.length; i++) {
@@ -356,35 +361,39 @@ final class LyricWorld {
 			pose.last().pose().set(frozen);
 			float baseX = -tw * 0.5f;
 			float baseY = i * lineStep;
+			Matrix4f lineBase = new Matrix4f((Matrix4fc) pose.last().pose());
 			if (LyricSettings.textShadow) {
 				float o = LyricSettings.shadowOffset;
 				int shadow = withAlpha(0x000000, alpha * LyricSettings.shadowOpacity);
+				pose.last().pose().set(lineBase);
+				pose.translate(0.0f, 0.0f, zShadow);
 				collector.submitText(
 					pose, baseX + o, baseY + o, seq, false,
-					Font.DisplayMode.NORMAL, FULL_BRIGHT, shadow, 0, 0
+					Font.DisplayMode.SEE_THROUGH, FULL_BRIGHT, shadow, 0, 0
 				);
 			}
 			if (LyricSettings.textOutline) {
 				int outline = withAlpha(0x000000, alpha * LyricSettings.outlineOpacity);
 				int t = LyricSettings.outlineThickness;
+				pose.last().pose().set(lineBase);
+				pose.translate(0.0f, 0.0f, zOutline);
 				for (int ox = -t; ox <= t; ox++) {
 					for (int oy = -t; oy <= t; oy++) {
 						if (ox == 0 && oy == 0) {
 							continue;
 						}
-						if (Math.max(Math.abs(ox), Math.abs(oy)) > t) {
-							continue;
-						}
 						collector.submitText(
 							pose, baseX + ox, baseY + oy, seq, false,
-							Font.DisplayMode.NORMAL, FULL_BRIGHT, outline, 0, 0
+							Font.DisplayMode.SEE_THROUGH, FULL_BRIGHT, outline, 0, 0
 						);
 					}
 				}
 			}
+			pose.last().pose().set(lineBase);
+			pose.translate(0.0f, 0.0f, zMain);
 			collector.submitText(
 				pose, baseX, baseY, seq, false,
-				Font.DisplayMode.NORMAL, FULL_BRIGHT, argb, 0, 0
+				Font.DisplayMode.SEE_THROUGH, FULL_BRIGHT, argb, 0, 0
 			);
 			pose.popPose();
 			submits++;

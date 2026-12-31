@@ -10,6 +10,14 @@ base {
 }
 
 repositories {
+	maven {
+		name = "lavalink"
+		url = "https://maven.lavalink.dev/releases"
+	}
+}
+
+configurations {
+	lavaplayerNatives
 }
 
 dependencies {
@@ -21,11 +29,35 @@ dependencies {
 	include(implementation("com.googlecode.soundlibs:mp3spi:1.9.5.4"))
 	include(implementation("com.googlecode.soundlibs:jlayer:1.0.1.4"))
 	include(implementation("com.googlecode.soundlibs:tritonus-share:0.3.7.4"))
+	// SoundCloud AAC/HLS playback (include() does not nest transitives — list them)
+	include(implementation("dev.arbjerg:lavaplayer:2.2.7"))
+	include(implementation("dev.arbjerg:lava-common:2.2.7"))
+	// Unpack natives into jar root (/natives/...) so Knot can load connector.dll
+	lavaplayerNatives "dev.arbjerg:lavaplayer-natives:2.2.7"
+	include(implementation("org.apache.httpcomponents:httpclient:4.5.14"))
+	include(implementation("org.apache.httpcomponents:httpcore:4.4.16"))
+	include(implementation("commons-logging:commons-logging:1.2"))
+	include(implementation("commons-codec:commons-codec:1.11"))
+	include(implementation("commons-io:commons-io:2.13.0"))
+	include(implementation("com.fasterxml.jackson.core:jackson-core:2.15.2"))
+	include(implementation("com.fasterxml.jackson.core:jackson-databind:2.15.2"))
+	include(implementation("com.fasterxml.jackson.core:jackson-annotations:2.15.2"))
+}
+
+tasks.register('unpackLavaplayerNatives', Copy) {
+	from({
+		zipTree(configurations.lavaplayerNatives.singleFile)
+	}) {
+		include 'natives/**'
+	}
+	into layout.buildDirectory.dir('generated/lavaplayerNatives')
 }
 
 processResources {
+	dependsOn unpackLavaplayerNatives
 	def version = project.version
 	inputs.property "version", version
+	from(layout.buildDirectory.dir('generated/lavaplayerNatives'))
 
 	filesMatching("fabric.mod.json") {
 		expand "version": version

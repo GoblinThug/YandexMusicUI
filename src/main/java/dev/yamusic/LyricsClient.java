@@ -28,10 +28,20 @@ final class LyricsClient {
 
 	static SyncedLyrics fetch(YandexApi api, String trackId, String title, String artist, long durationMs)
 		throws Exception {
-		SyncedLyrics fromYandex = fromYandex(api, trackId, durationMs);
-		if (fromYandex != null && !fromYandex.empty()) {
-			LOG.info("Yandex lyrics: {} lines", fromYandex.lines.size());
-			return fromYandex;
+		// Non-Yandex ids: Spotify / SoundCloud — LRCLIB only.
+		boolean externalId = trackId != null && (
+			trackId.startsWith("spotify:")
+				|| trackId.startsWith("soundcloud:")
+				|| trackId.length() == 22
+				|| YaMusic.PLAYER.usingSoundCloud()
+				|| YaMusic.PLAYER.usingSpotify()
+		);
+		if (!externalId) {
+			SyncedLyrics fromYandex = fromYandex(api, trackId, durationMs);
+			if (fromYandex != null && !fromYandex.empty()) {
+				LOG.info("Yandex lyrics: {} lines", fromYandex.lines.size());
+				return fromYandex;
+			}
 		}
 		SyncedLyrics fromLib = fromLrclib(title, artist, durationMs);
 		if (fromLib != null && !fromLib.empty()) {
