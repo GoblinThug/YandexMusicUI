@@ -106,6 +106,10 @@ public final class YaMusic implements ClientModInitializer {
 
 	static void switchHud() {
 		visible = !visible;
+		if (visible) {
+			// Idle fade may already be at 0 — force a full-opacity hold when showing again.
+			punchWidgetFade();
+		}
 		try {
 			Files.writeString(SETTING, visible ? "on" : "off");
 		} catch (IOException e) {

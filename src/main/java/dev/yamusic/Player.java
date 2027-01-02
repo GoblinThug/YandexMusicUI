@@ -158,7 +158,7 @@ final class Player implements AutoCloseable {
 			}
 		} catch (Exception ignored) {
 		}
-		audio.onFinished(() -> actions.offer(Action.NEXT));
+		audio.onFinished(() -> actions.offer(Action.AUTO_NEXT));
 	}
 
 	private SoundCloudPlayer sc() {
@@ -168,7 +168,7 @@ final class Player implements AutoCloseable {
 				p = scPlayer;
 				if (p == null) {
 					p = new SoundCloudPlayer();
-					p.onFinished(() -> actions.offer(Action.NEXT));
+					p.onFinished(() -> actions.offer(Action.AUTO_NEXT));
 					p.setVolume(audio.volume());
 					scPlayer = p;
 				}
@@ -621,10 +621,10 @@ final class Player implements AutoCloseable {
 					if (cur != null && !pb.trackId().isEmpty() && !pb.trackId().equals(cur.id())
 						&& remoteTrackId.equals(cur.id())) {
 						// Spotify moved on — follow with next in our queue.
-						actions.offer(Action.NEXT);
+						actions.offer(Action.AUTO_NEXT);
 					}
 					if (cur != null && pb.durationMs() > 0L && pb.positionMs() >= pb.durationMs() - 600L && !pb.playing()) {
-						actions.offer(Action.NEXT);
+						actions.offer(Action.AUTO_NEXT);
 					}
 				} catch (InterruptedException e) {
 					return;
@@ -642,8 +642,10 @@ final class Player implements AutoCloseable {
 					case RELOAD -> reload();
 					case LOGIN_CODE -> beginCodeLogin();
 					case LOGOUT -> doLogout();
-					case PREVIOUS -> skip(-1);
-					case NEXT -> skip(1);
+					case PREVIOUS -> skip(-1, keepPlaybackGoing());
+					case NEXT -> skip(1, keepPlaybackGoing());
+					// Track ended (or Spotify advanced) — audio is already idle, still continue.
+					case AUTO_NEXT -> skip(1, true);
 					case TOGGLE -> togglePlay();
 					case LIKE -> like(true);
 					case DISLIKE -> like(false);
@@ -997,12 +999,12 @@ final class Player implements AutoCloseable {
 				int gen = generation.incrementAndGet();
 				loadIndex(Math.min(index, queue.size() - 1), gen, keepPlaybackGoing());
 			} else {
-				skip(1);
+				skip(1, keepPlaybackGoing());
 			}
 		}
 	}
 
-	private void skip(int delta) throws Exception {
+	private void skip(int delta, boolean startAudio) throws Exception {
 		if (queue.isEmpty()) {
 			if (loggedIn()) {
 				reload();
@@ -1010,7 +1012,6 @@ final class Player implements AutoCloseable {
 			return;
 		}
 		int gen = generation.incrementAndGet();
-		boolean keepPlaying = keepPlaybackGoing();
 		if (shuffle && queue.size() > 1 && delta != 0) {
 			if (mode == Source.WAVE && wavePlayed.size() >= Math.max(1, queue.size() - 1)) {
 				List<YandexApi.Track> more = moreWaveTracks();
@@ -1028,7 +1029,7 @@ final class Player implements AutoCloseable {
 			if (next == index) {
 				next = (index + 1) % queue.size();
 			}
-			loadIndex(next, gen, keepPlaying);
+			loadIndex(next, gen, startAudio);
 			return;
 		}
 		int next = index + delta;
@@ -1044,7 +1045,8 @@ final class Player implements AutoCloseable {
 			next = 0;
 		}
 		if (next >= queue.size()) {
-			if (mode == Source.LIKED || mode == Source.SEARCH) {
+			// Liked / search loop; wave keeps going over known tracks if API has nothing more.
+			if (mode == Source.LIKED || mode == Source.SEARCH || (startAudio && !queue.isEmpty())) {
 				next = 0;
 			} else {
 				statusMessage = "Треки закончились";
@@ -1052,7 +1054,7 @@ final class Player implements AutoCloseable {
 				return;
 			}
 		}
-		loadIndex(next, gen, keepPlaying);
+		loadIndex(next, gen, startAudio);
 	}
 
 	private static String shortError(Throwable e) {
@@ -1374,6 +1376,8 @@ final class Player implements AutoCloseable {
 		PREVIOUS,
 		TOGGLE,
 		NEXT,
+		/** Natural end of track — always start the following song. */
+		AUTO_NEXT,
 		RELOAD,
 		LOGIN_CODE,
 		LOGOUT,
